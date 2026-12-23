@@ -1,0 +1,116 @@
+import serial
+import sys
+import numpy as np
+import matplotlib.pyplot as plt
+import matplotlib.animation as animation
+
+# --- STEP 1: HARDWARE SERIAL SETUP FOR BOTH SENSORS ---
+try:
+    # Sensor 1 (Primary UART pins - angled Left)
+    try:
+        ser1 = serial.Serial('/dev/ttyS0', 256000, timeout=0.1)
+    except:
+        ser1 = serial.Serial('/dev/ttyAMA0', 256000, timeout=0.1)
+        
+    # Sensor 2 (UART3 pins - angled Right)
+    ser2 = serial.Serial('/dev/ttyAMA1', 256000, timeout=0.1)
+    print("✅ Both Radar Sensors successfully connected!")
+except Exception as e:
+    print(f"❌ ERROR: Failed to open serial connections: {e}")
+    print("👉 Ensure you added 'dtoverlay=uart3' to your /boot/firmware/config.txt file.")
+    sys.exit(1)
+
+# --- STEP 2: POLAR RADAR GRAPH SETUP (Optimized for 3.5" Screen) ---
+# Figsize (4.8, 3.2) perfectly maps the 480x320 aspect ratio of 3.5" HDMI displays
+fig = plt.figure(figsize=(4.8, 3.2))
+ax = fig.add_subplot(111, polar=True)
+
+fig.patch.set_facecolor('black')
+ax.set_facecolor('#051a05')      # Deep dark green tactical theme
+ax.set_theta_zero_location('N')  # Zero degrees points straight ahead
+
+# Constrain display to a wide 120-degree forward-facing arc (-60 to +60 degrees)
+ax.set_thetamin(-60)
+ax.set_thetamax(60)
+ax.set_ylim(0, 8)  # 8.0 Meters maximum range tracking
+
+# Thickened grid lines for high visibility on smaller, lower-resolution panels
+ax.grid(True, color='#10e610', linestyle='-', linewidth=0.8, alpha=0.5)
+ax.tick_params(colors='#10e610', labelsize=8) # Scaled down text size
+
+# Sonar sweep line overlay
+sweep_angles = np.linspace(np.radians(-60), np.radians(60), 20)
+sweep_radii = [8.0] * len(sweep_angles)
+sweep_line, = ax.plot(sweep_angles, sweep_radii, color='#15fa15', linewidth=3, alpha=0.8)
+
+# Two separate target blips: Left Radar and Right Radar
+left_blip, = ax.plot([], [], color='#61ff61', marker='o', markersize=10, 
+                       markeredgecolor='white', markeredgewidth=1, alpha=0.0)
+right_blip, = ax.plot([], [], color='#61ff61', marker='o', markersize=10, 
+                        markeredgecolor='white', markeredgewidth=1, alpha=0.0)
+
+# Scaled down HUD text meters to fit tight screen real estate without overlapping
+left_text = ax.text(-0.5, 2.0, "L: 0.0m", color='#61ff61', weight='bold', fontsize=10, ha='center')
+right_text = ax.text(0.5, 2.0, "R: 0.0m", color='#61ff61', weight='bold', fontsize=10, ha='center')
+
+# --- STEP 3: DATA STREAM PROCESSING ---
+current_sweep_angle = np.radians(-60)
+sweep_direction = 1
+
+def parse_radar_packet(serial_connection):
+    """Scans the hardware buffer for a valid 23-byte data packet from an HLK-LD2410C."""
+    if serial_connection.in_waiting >= 23:
+        packet = serial_connection.read(serial_connection.in_waiting)
+        for i in range(len(packet) - 23):
+            if packet[i:i+4] == b'\xf4\xf3\xf2\xf1':  # Target packet structural header
+                target_type = packet[i + 8]
+                if target_type != 0x00:  # 0x00 means completely empty room (no targets)
+                    # Bytes 13 and 14 contain the distance value measured in centimeters
+                    dist_cm = packet[i + 13] + (packet[i + 14] << 8)
+                    return dist_cm / 100.0  # Convert to metric meters
+    return None
+
+def update_radar(frame):
+    global current_sweep_angle, sweep_direction
+    
+    # Process streams from both sensors independently
+    left_distance = parse_radar_packet(ser1)
+    right_distance = parse_radar_packet(ser2)
+    
+    # Handle Sonar Sweep Line Animation
+    current_sweep_angle += np.radians(6) * sweep_direction
+    if current_sweep_angle >= np.radians(60): sweep_direction = -1
+    elif current_sweep_angle <= np.radians(-60): sweep_direction = 1
+    sweep_line.set_xdata([current_sweep_angle, current_sweep_angle])
+
+    # Update LEFT Sensor Visuals (Plotted at a static -30 degree angle offset)
+    if left_distance and 0 < left_distance <= 8.0:
+        left_blip.set_data([np.radians(-30)], [left_distance])
+        left_blip.set_alpha(0.9)
+        left_text.set_text(f"L: {left_distance:.1f}m")
+    else:
+        alpha = left_blip.get_alpha()
+        if alpha and alpha > 0.1: left_blip.set_alpha(alpha - 0.1)
+        else: 
+            left_blip.set_data([], [])
+            left_text.set_text("L: 0.0m")
+
+    # Update RIGHT Sensor Visuals (Plotted at a static +30 degree angle offset)
+    if right_distance and 0 < right_distance <= 8.0:
+        right_blip.set_data([np.radians(30)], [right_distance])
+        right_blip.set_alpha(0.9)
+        right_text.set_text(f"R: {right_distance:.1f}m")
+    else:
+        alpha = right_blip.get_alpha()
+        if alpha and alpha > 0.1: right_blip.set_alpha(alpha - 0.1)
+        else: 
+            right_blip.set_data([], [])
+            right_text.set_text("R: 0.0m")
+
+    return sweep_line, left_blip, right_blip, left_text, right_text
+
+# Run the display interface at a smooth, optimized refresh rate
+# Tight layout removes margins to maximize physical viewing space
+ani = animation.FuncAnimation(fig, update_radar, blit=True, interval=33, cache_frame_data=False)
+plt.tight_layout(pad=0.2)
+plt.show()
